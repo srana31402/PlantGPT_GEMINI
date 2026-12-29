@@ -68,6 +68,55 @@ class AppTests(unittest.TestCase):
         self.demo(); self.demo()
         self.assertEqual(len(self.client.get("/api/documents").json()),1)
         self.assertEqual(len(self.client.get("/api/datasets").json()),2)
+    def test_pdf_page_reference_full_text_and_open(self):
+        pdf=(Path(__file__).parent/"fixtures"/"synthetic_manual.pdf").read_bytes()
+        r=self.client.post("/api/upload",data={"role":"knowledge"},files={"file":("manual.pdf",pdf,"application/pdf")})
+        self.assertEqual(r.status_code,200,r.text)
+        self.assertEqual(r.json()["chunks"],3)
+        docid=r.json()["id"]
+        result=self.client.post("/api/ask",json={"question":"What is pressure drift?","document_id":docid}).json()
+        self.assertEqual(result["sources"][0]["location"],"page 2")
+        self.assertIn("do not confirm an equipment fault",result["answer"])
+        self.assertIn("\n",result["sources"][0]["text"])
+        self.assertEqual(result["sources"][0]["pdf_url"],f"/api/documents/{docid}/pdf#page=2")
+        self.assertIn("page 3",[x["location"] for x in result["sources"]])
+        response=self.client.get(f"/api/documents/{docid}/pdf")
+        self.assertEqual(response.content,pdf)
+        self.assertIn("application/pdf",response.headers["content-type"])
+        follow=self.client.post("/api/ask",json={"question":"Explain more","history":["What is pressure drift?"],"document_id":docid}).json()
+        self.assertEqual(follow["sources"][0]["location"],"page 2")
+
+    def test_no_evidence_for_unrelated_query(self):
+        self.demo()
+        r=self.client.post("/api/ask",json={"question":"What is extraterrestrial astronomy?"}).json()
+        self.assertEqual(r["mode"],"no_evidence")
+
+    def test_reindex_legacy_document(self):
+        from database.store import Store
+        from retrieval.ingest import digest
+        path=Path(self.tmp.name)/"test.db"
+        store=Store(path)
+        pdf=(Path(__file__).parent/"fixtures"/"synthetic_manual.pdf").read_bytes()
+        with store.connect() as db:
+            docid=db.execute("INSERT INTO documents(name,digest,created,index_version) VALUES(?,?,?,1)",("manual.pdf",digest(pdf),"old")).lastrowid
+            db.execute("INSERT INTO chunks(document_id,location,text) VALUES(?,?,?)",(docid,"page 2, part 1","truncated"))
+        r=self.client.post("/api/upload",data={"role":"knowledge"},files={"file":("manual.pdf",pdf,"application/pdf")}).json()
+        self.assertTrue(r["reindexed"])
+        self.assertEqual(r["id"],docid)
+        self.assertEqual(len(store.chunks()),3)
+
+    def test_gemini_continues_truncated_and_rejects_second_truncation(self):
+        src=[{"ref":"S1","name":"manual","location":"page 2","text":"Source evidence."}]
+        with patch.dict(os.environ,{"GEMINI_ENABLED":"1","GEMINI_API_KEY":"test-only"}):
+            with patch("generation.gemini._request",side_effect=[("Complete first paragraph [S1].\n\nCut par", "MAX_TOKENS"),("Complete second paragraph [S1].","STOP")]) as request:
+                answer=generate("test question",src)
+                self.assertIn("Complete first paragraph",answer)
+                self.assertIn("Complete second paragraph",answer)
+                self.assertNotIn("Cut par",answer)
+                self.assertEqual(request.call_count,2)
+            with patch("generation.gemini._request",side_effect=[("Still cut","MAX_TOKENS"),("Still cut","MAX_TOKENS")]):
+                with self.assertRaises(GeminiError): generate("test question",src)
+
     def test_gemini_transport_and_validation(self):
         source=[{"ref":"S1","name":"note","location":"p1","text":"evidence"}]
         def mock_response(text):
