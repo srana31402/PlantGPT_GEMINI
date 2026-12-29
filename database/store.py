@@ -19,6 +19,11 @@ class Store:
             CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY, created TEXT NOT NULL, operator TEXT NOT NULL, shift TEXT NOT NULL, equipment TEXT NOT NULL, observation TEXT NOT NULL, status TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS feedback(id INTEGER PRIMARY KEY, created TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, verdict TEXT NOT NULL, note TEXT NOT NULL);
             """)
+            columns={r[1] for r in db.execute("PRAGMA table_info(documents)")}
+            if "index_version" not in columns:
+                db.execute("ALTER TABLE documents ADD COLUMN index_version INTEGER NOT NULL DEFAULT 1")
+            if "pdf_content" not in columns:
+                db.execute("ALTER TABLE documents ADD COLUMN pdf_content BLOB")
     @contextmanager
     def connect(self):
         db = sqlite3.connect(self.path, timeout=15)
@@ -32,20 +37,29 @@ class Store:
             raise
         finally:
             db.close()
-    def add_document(self, name, digest, chunks):
+    def add_document(self, name, digest, chunks, pdf_content=None):
         with self.connect() as db:
-            old = db.execute("SELECT id FROM documents WHERE digest=?", (digest,)).fetchone()
+            old=db.execute("SELECT id,index_version FROM documents WHERE digest=?",(digest,)).fetchone()
+            if old and old["index_version"]>=2:
+                return {"id":old["id"],"duplicate":True,"chunks":0,"reindexed":False}
             if old:
-                return {"id":old["id"],"duplicate":True,"chunks":0}
-            docid = db.execute("INSERT INTO documents(name,digest,created) VALUES(?,?,?)",(name,digest,now())).lastrowid
-            db.executemany("INSERT INTO chunks(document_id,location,text) VALUES(?,?,?)", [(docid,loc,text) for loc,text in chunks])
-            return {"id":docid,"duplicate":False,"chunks":len(chunks)}
+                docid=old["id"]
+                db.execute("DELETE FROM chunks WHERE document_id=?",(docid,))
+                db.execute("UPDATE documents SET name=?,index_version=2,pdf_content=? WHERE id=?",(name,pdf_content,docid))
+            else:
+                docid=db.execute("INSERT INTO documents(name,digest,created,index_version,pdf_content) VALUES(?,?,?,2,?)",(name,digest,now(),pdf_content)).lastrowid
+            db.executemany("INSERT INTO chunks(document_id,location,text) VALUES(?,?,?)",[(docid,loc,text) for loc,text in chunks])
+            return {"id":docid,"duplicate":False,"chunks":len(chunks),"reindexed":bool(old)}
     def documents(self):
         with self.connect() as db:
-            return [dict(x) for x in db.execute("SELECT d.id,d.name,d.created,count(c.id) chunks FROM documents d LEFT JOIN chunks c ON c.document_id=d.id GROUP BY d.id ORDER BY d.id DESC")]
+            return [dict(x) for x in db.execute("SELECT d.id,d.name,d.created,d.index_version,(d.pdf_content IS NOT NULL) has_pdf,count(c.id) chunks FROM documents d LEFT JOIN chunks c ON c.document_id=d.id GROUP BY d.id ORDER BY d.id DESC")]
     def chunks(self):
         with self.connect() as db:
-            return [dict(x) for x in db.execute("SELECT c.id,d.name,c.location,c.text FROM chunks c JOIN documents d ON d.id=c.document_id ORDER BY c.id")]
+            return [dict(x) for x in db.execute("SELECT c.id,c.document_id,d.name,c.location,c.text,d.index_version,(d.pdf_content IS NOT NULL) has_pdf FROM chunks c JOIN documents d ON d.id=c.document_id ORDER BY c.id")]
+    def pdf(self,docid):
+        with self.connect() as db:
+            row=db.execute("SELECT pdf_content FROM documents WHERE id=?",(docid,)).fetchone()
+            return row["pdf_content"] if row else None
     def add_dataset(self,name,role,digest,rows):
         with self.connect() as db:
             other = db.execute("SELECT id,role FROM datasets WHERE digest=?", (digest,)).fetchone()
