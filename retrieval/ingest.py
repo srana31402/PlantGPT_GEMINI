@@ -30,20 +30,20 @@ def parse_csv(data):
     if not rows: raise ValueError("CSV contains no data.")
     return rows
 
-def split_text(text,location,size=1100,overlap=150):
-    text=" ".join(text.split())
+def split_text(text,location,size=2400):
+    """Group intact paragraphs; a large paragraph is never silently sliced."""
+    import re
+    text=text.replace("\r\n","\n").replace("\r","\n").strip()
     if not text: return []
-    chunks=[]
-    start=0
-    while start<len(text):
-        end=min(start+size,len(text))
-        if end<len(text):
-            split=text.rfind(" ",start+size//2,end)
-            if split>start: end=split
-        chunks.append((f"{location}, part {len(chunks)+1}",text[start:end]))
-        if end==len(text): break
-        start=max(start+1,end-overlap)
-    return chunks
+    paragraphs=[part.strip() for part in re.split(r"\n[ \t]*\n+",text) if part.strip()]
+    groups=[]
+    current=[]
+    for paragraph in paragraphs:
+        if current and sum(len(p)+2 for p in current)+len(paragraph)>size:
+            groups.append("\n\n".join(current)); current=[]
+        current.append(paragraph)
+    if current: groups.append("\n\n".join(current))
+    return [(f"{location}, part {i}",group) for i,group in enumerate(groups,1)]
 
 def extract(name,data):
     ext=Path(name).suffix.lower()
@@ -51,11 +51,19 @@ def extract(name,data):
     if ext==".pdf":
         from pypdf import PdfReader
         reader=PdfReader(io.BytesIO(data))
-        units=[(f"page {i}",p.extract_text() or "") for i,p in enumerate(reader.pages,1)]
+        if reader.is_encrypted:
+            raise ValueError("Encrypted PDF: unlock a permitted copy before upload.")
+        # Physical PDF page numbers (1-indexed); retain complete page text
+        # and line/paragraph structure instead of character-window slicing.
+        units=[]
+        for i,page in enumerate(reader.pages,1):
+            text=page.extract_text(extraction_mode="layout") or ""
+            if not text.strip(): text=page.extract_text() or ""
+            if text.strip(): units.append((f"page {i}",text.strip()))
     elif ext==".docx":
         from docx import Document
         doc=Document(io.BytesIO(data))
-        units=[("document","\n".join(p.text for p in doc.paragraphs))]
+        units=[("document","\n\n".join(p.text for p in doc.paragraphs))]
         for i,t in enumerate(doc.tables,1):
             units.append((f"table {i}","\n".join(" | ".join(c.text for c in r.cells) for r in t.rows)))
     elif ext==".xlsx":
@@ -83,7 +91,12 @@ def extract(name,data):
         units=[("text",decode(data))]
     chunks=[]
     for loc,text in units:
-        chunks.extend(split_text(text,loc))
+        if ext==".pdf":
+            if len(text)>50000:
+                raise ValueError(f"{loc} has unusually large extracted text; split or simplify the PDF.")
+            chunks.append((loc,text))
+        else:
+            chunks.extend(split_text(text,loc))
         if len(chunks)>MAX_CHUNKS: raise ValueError("Document too large; split into smaller files.")
     if not chunks: raise ValueError("No extractable text. OCR the document first.")
     return chunks
