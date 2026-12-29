@@ -1,0 +1,3 @@
+SYNTHETIC TRAINING DOCUMENT — not an actual plant manual or safe operating instruction.
+Demo process documentation: the synthetic reference dataset contains temperature, pressure and flow measurements. Pressure drift means the pressure measurements have gradually moved away from the historical training distribution. This observation alone does not establish a fault or cause. Different simulated operating conditions can create similar patterns.
+Demo operator log: record the equipment identifier, shift, observed measurement change, relevant source reference and review status. An authorized human reviewer must check the underlying evidence before drawing conclusions.
