@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from typing import Literal
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from config import ROOT,DB_PATH,MAX_BYTES
@@ -18,7 +18,9 @@ class Question(BaseModel):
     question: str = Field(min_length=3,max_length=1500)
     use_gemini: bool=False
     approved_data: bool=False
-    k: int=Field(default=5,ge=1,le=8)
+    k: int=Field(default=8,ge=1,le=12)
+    history:list[str]=Field(default_factory=list,max_length=4)
+    document_id:int|None=None
 
 class Analysis(BaseModel):
     train_id:int
@@ -36,12 +38,12 @@ class Log(BaseModel):
 
 class Feedback(BaseModel):
     question:str=Field(min_length=1,max_length=1500)
-    answer:str=Field(min_length=1,max_length=15000)
+    answer:str=Field(min_length=1,max_length=160000)
     verdict:Literal["Accepted","Needs correction"]
     note:str=Field(default="",max_length=2000)
 
 def create_app(path=DB_PATH):
-    app=FastAPI(title="PlantLog-GPT",version="2.0")
+    app=FastAPI(title="PlantLog-GPT",version="3.0")
     store=Store(path)
     app.mount("/static",StaticFiles(directory=ROOT/"static"),name="static")
     @app.get("/")
@@ -51,6 +53,11 @@ def create_app(path=DB_PATH):
         return {"status":"ok","gemini_enabled":enabled(),"model":os.getenv("GEMINI_MODEL",DEFAULT_MODEL)}
     @app.get("/api/documents")
     def documents(): return store.documents()
+    @app.get("/api/documents/{docid}/pdf")
+    def original_pdf(docid:int):
+        data=store.pdf(docid)
+        if data is None: raise HTTPException(404,"Original PDF unavailable. Re-upload it to enable page links.")
+        return Response(data,media_type="application/pdf",headers={"Content-Disposition":"inline","X-Content-Type-Options":"nosniff","Cache-Control":"private, no-store"})
     @app.get("/api/datasets")
     def datasets(): return store.datasets()
     @app.post("/api/upload")
@@ -64,7 +71,7 @@ def create_app(path=DB_PATH):
                 with store.connect() as db:
                     if db.execute("SELECT 1 FROM datasets WHERE digest=?",(digest(data),)).fetchone():
                         raise ValueError("Sensor dataset cannot also be indexed as knowledge.")
-                return store.add_document(name,digest(data),extract(name,data))
+                return store.add_document(name,digest(data),extract(name,data),pdf_content=data if name.lower().endswith(".pdf") else None)
             if not name.lower().endswith(".csv"): raise ValueError("Sensor datasets must be CSV.")
             with store.connect() as db:
                 if role=="test" and db.execute("SELECT 1 FROM documents WHERE digest=?",(digest(data),)).fetchone():
@@ -74,18 +81,33 @@ def create_app(path=DB_PATH):
         except Exception: raise HTTPException(400,"Could not parse file. Check its format and contents.") from None
     @app.post("/api/ask")
     def ask(query:Question):
-        sources=retrieve(store.chunks(),query.question,query.k)
+        if any(len(q)>1500 for q in query.history): raise HTTPException(400,"History question is too long.")
+        sources=retrieve(store.chunks(),query.question,query.k,history=query.history,document_id=query.document_id)
         if not sources: return {"answer":"No sufficiently matching indexed evidence. Upload a relevant document or revise the question.","sources":[],"mode":"no_evidence"}
-        local="Retrieved evidence (not a generated diagnosis):\n"+"\n\n".join(f'[{s["ref"]}] {s["text"]}' for s in sources[:3])
+        local="Full retrieved evidence (not a generated answer):\n\n"+"\n\n".join(f'[{s["ref"]}] {s["name"]} — {s["location"]}\n{s["text"]}' for s in sources)
         response={"answer":local,"sources":sources,"mode":"local"}
         if query.use_gemini:
             if not query.approved_data:
                 response["warning"]="Confirm that selected evidence and question can be sent to Gemini."
             else:
-                try:
-                    response.update(answer=generate(query.question,sources),mode="gemini")
-                except GeminiError as exc:
-                    response["warning"]=str(exc)+" Showing local evidence instead."
+                # Explicit bounded context for free-tier use; leave every displayed page whole.
+                selected=[]
+                budget=80000
+                for src in sources:
+                    if len(src["text"])<=budget:
+                        selected.append(src);budget-=len(src["text"])
+                if not selected:
+                    response["warning"]="Full selected pages exceed the Gemini context budget. Showing local pages."
+                else:
+                    try:
+                        prompt=query.question
+                        if query.history:
+                            prompt+="\nPrevious user questions (context only): "+" | ".join(query.history[-2:])
+                        response.update(answer=generate(prompt,selected),mode="gemini")
+                        if len(selected)<len(sources):
+                            response["warning"]="Some complete pages were not sent due to the context budget; all retrieved pages remain visible."
+                    except GeminiError as exc:
+                        response["warning"]=str(exc)+" Showing full local evidence instead."
         return response
     @app.post("/api/analyze")
     def analysis(request:Analysis):
